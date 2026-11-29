@@ -1534,7 +1534,12 @@ record MUnionVariant(
     TokenPos pos
 ) {}
 
-record MProgram(List<MDeclaration> declarations) {}
+// Module directives are kept by module name, as instances no longer belong to a module; the
+// directives of each instance's own declaration stay on the instance.
+record MProgram(
+    List<MDeclaration> declarations,
+    Map<String, List<Directive>> moduleDirectives
+) {}
 
 String monoToString(MArg arg) {
     return switch (arg) {
@@ -1596,7 +1601,13 @@ final class Monomorphizer {
             }
         }
 
-        return new MProgram(List.copyOf(done.values()));
+        var moduleDirectives = new LinkedHashMap<String, List<Directive>>();
+
+        for (var module : program.modules()) {
+            moduleDirectives.put(module.name(), module.directives());
+        }
+
+        return new MProgram(List.copyOf(done.values()), moduleDirectives);
     }
 
     private void instantiate(Instance instance, TokenPos at) {
@@ -3014,6 +3025,20 @@ TreeNode toTreeNode(Record node) {
                 )
             );
             case List<?> list -> label.append(" ").append(list);
+            case Map<?, ?> map when map.isEmpty() -> {
+            }
+            case Map<?, ?> map -> children.add(
+                new TreeNode(
+                    name,
+                    map
+                        .entrySet()
+                        .stream()
+                        .map(e ->
+                            toTreeNode(e.getKey().toString(), e.getValue())
+                        )
+                        .toList()
+                )
+            );
             default -> label.append(" ").append(value);
         }
     }
@@ -3023,6 +3048,25 @@ TreeNode toTreeNode(Record node) {
     }
 
     return new TreeNode(label.toString(), children);
+}
+
+// A map entry is a node named by its key, with a list of records as its children.
+TreeNode toTreeNode(String key, Object value) {
+    if (!(value instanceof List<?> list)) {
+        return new TreeNode(key + " " + value, List.of());
+    }
+
+    return new TreeNode(
+        key,
+        list
+            .stream()
+            .map(x ->
+                x instanceof Record r
+                    ? toTreeNode(r)
+                    : new TreeNode(x.toString(), List.of())
+            )
+            .toList()
+    );
 }
 
 void renderTree(TreeNode node, String prefix, boolean last, StringBuilder out) {
