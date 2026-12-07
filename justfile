@@ -22,6 +22,10 @@ resolve file:
 mono file:
     java {{ main }} --mono {{ file }}
 
+# Print the wire size of every instance: a fixed size, or a minimum like `2+`
+layout file:
+    java {{ main }} --layout {{ file }}
+
 # Generate a C++ header with the model types of a schema into a directory
 cpp file out:
     java {{ main }} --cpp {{ file }} -o {{ out }}

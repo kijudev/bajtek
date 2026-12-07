@@ -13,7 +13,7 @@
     (type ipv4 (bytestring 4))
     (type ipv6 (bytestring 16))
     (type flags (bits 3))
-    (type checksum (bytes 4) (#endian big))
+    (type checksum (bytes 4))
 
     (struct (pair A B) (
         (first A)
@@ -39,8 +39,8 @@
 
     (struct endpoint (
         (host address)
-        (port u16 (#endian big))
-    ) #pack)
+        (port u16)
+    ))
 
     (* Messages *)
 
@@ -79,13 +79,13 @@
         (magic (bytestring 4))
         (version u8)
         (flags flags)
-        (sequence u32 (#endian big))
+        (sequence u32)
         (source endpoint)
-    ) #pack)
+    ))
 
     (struct packet (
         (header header)
         (payload message)
         (checksum checksum)
-    ) #pack (#endian little))
+    ))
 ))

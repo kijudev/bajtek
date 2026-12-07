@@ -1,7 +1,13 @@
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 
-// >---------------------------------------------------------------------- Lexer
+// >------------------------------------------------------------- Pipeline Types
+
+// Every stage of the compiler, in order: tokens, S-expressions, the typed AST, resolved
+// declarations, monomorphized instances and their wire layout. Each stage holds only what the
+// next one needs; the passes that turn one into the next follow below.
+
+// >--------------------------------------------------------------------- Tokens
 
 enum TokenKind {
     PARENL,
@@ -15,6 +21,269 @@ enum TokenKind {
 record TokenPos(int line, int column) {}
 
 record Token(TokenKind kind, String text, TokenPos pos) {}
+
+// >-------------------------------------------------------------- S-expressions
+
+sealed interface Expr permits AtomExpr, NumberExpr, StringExpr, ListExpr {
+    TokenPos pos();
+}
+
+record AtomExpr(String name, TokenPos pos) implements Expr {}
+
+record NumberExpr(int value, TokenPos pos) implements Expr {}
+
+record StringExpr(String value, TokenPos pos) implements Expr {}
+
+record ListExpr(List<Expr> items, TokenPos pos) implements Expr {
+    ListExpr {
+        items = List.copyOf(items);
+    }
+}
+
+// >------------------------------------------------------------------------ Ast
+
+// The schema as it is written, one module per file.
+interface Ast {
+    record Module(
+        String name,
+        String file,
+        List<Import> imports,
+        List<Declaration> declarations,
+        TokenPos pos
+    ) {}
+
+    // An open import brings the module's declarations into scope unqualified.
+    record Import(String module, boolean open, TokenPos pos) {}
+
+    sealed interface Declaration permits Alias, Native, Struct, Union {
+        String name();
+
+        List<String> params();
+
+        TokenPos pos();
+    }
+
+    record Alias(
+        String name,
+        List<String> params,
+        Type target,
+        TokenPos pos
+    ) implements Declaration {}
+
+    // Written (type name (bytes N) (#native kind)): N bytes that codegen maps to a native type.
+    record Native(
+        String name,
+        List<String> params,
+        String kind,
+        Type size,
+        TokenPos pos
+    ) implements Declaration {}
+
+    record Struct(
+        String name,
+        List<String> params,
+        List<Field> fields,
+        TokenPos pos
+    ) implements Declaration {}
+
+    record Field(String name, Type type, TokenPos pos) {}
+
+    record Union(
+        String name,
+        List<String> params,
+        List<Variant> variants,
+        TokenPos pos
+    ) implements Declaration {}
+
+    record Variant(String name, Type type, TokenPos pos) {}
+
+    sealed interface Type permits Ref, Number, Bytes, Bits, Array, Slice {
+        TokenPos pos();
+    }
+
+    // The name as written: a declaration or type parameter `foo`, or qualified `module/foo`.
+    record Ref(String name, List<Type> args, TokenPos pos) implements Type {}
+
+    // A type-level number, e.g. an array length: (array u32 4) or (numarray 4).
+    record Number(int value, TokenPos pos) implements Type {}
+
+    // The size is a number or a type parameter, e.g. (bytes 4) or (bytes N).
+    record Bytes(Type size, TokenPos pos) implements Type {}
+
+    record Bits(Type size, TokenPos pos) implements Type {}
+
+    record Array(Type element, Type size, TokenPos pos) implements Type {}
+
+    record Slice(Type element, Type size, TokenPos pos) implements Type {}
+}
+
+// >------------------------------------------------------------------- Resolved
+
+// The canonical name of a declaration, written `module/name`.
+record CanonicalName(String module, String name) {
+    @Override
+    public String toString() {
+        return module + "/" + name;
+    }
+}
+
+// Every name bound to its declaration. Declarations of all modules are in one table, in load
+// order, so dependencies come before the modules that import them.
+interface Resolved {
+    record Program(
+        SequencedMap<String, Module> modules,
+        SequencedMap<CanonicalName, Declaration> declarations
+    ) {}
+
+    record Module(String name, String file) {}
+
+    sealed interface Declaration permits Alias, Native, Struct, Union {
+        CanonicalName name();
+
+        List<String> params();
+
+        TokenPos pos();
+    }
+
+    record Alias(
+        CanonicalName name,
+        List<String> params,
+        Type target,
+        TokenPos pos
+    ) implements Declaration {}
+
+    record Native(
+        CanonicalName name,
+        List<String> params,
+        String kind,
+        Type size,
+        TokenPos pos
+    ) implements Declaration {}
+
+    record Struct(
+        CanonicalName name,
+        List<String> params,
+        List<Field> fields,
+        TokenPos pos
+    ) implements Declaration {}
+
+    record Field(String name, Type type, TokenPos pos) {}
+
+    // The tag is always the prelude's u8 for now, but may become configurable.
+    record Union(
+        CanonicalName name,
+        List<String> params,
+        List<Variant> variants,
+        Type tag,
+        TokenPos pos
+    ) implements Declaration {}
+
+    record Variant(String name, Type type, TokenPos pos) {}
+
+    sealed interface Type
+        permits Ref, Param, Number, Bytes, Bits, Array, Slice
+    {
+        TokenPos pos();
+    }
+
+    record Ref(
+        CanonicalName name,
+        List<Type> args,
+        TokenPos pos
+    ) implements Type {}
+
+    // A reference to a type parameter of the enclosing declaration.
+    record Param(String name, TokenPos pos) implements Type {}
+
+    record Number(int value, TokenPos pos) implements Type {}
+
+    // The size is a Number or a Param of number kind.
+    record Bytes(Type size, TokenPos pos) implements Type {}
+
+    record Bits(Type size, TokenPos pos) implements Type {}
+
+    record Array(Type element, Type size, TokenPos pos) implements Type {}
+
+    record Slice(Type element, Type size, TokenPos pos) implements Type {}
+}
+
+// >----------------------------------------------------------------------- Mono
+
+// Every declaration instantiated with concrete arguments: no parameters are left.
+interface Mono {
+    sealed interface Arg permits Type, Number {}
+
+    sealed interface Type extends Arg permits Ref, Bytes, Bits, Array, Slice {}
+
+    record Number(int value) implements Arg {}
+
+    record Instance(CanonicalName name, List<Arg> args) {
+        public Instance {
+            args = List.copyOf(args);
+        }
+    }
+
+    record Ref(Instance instance) implements Type {}
+
+    record Bytes(int size) implements Type {}
+
+    record Bits(int size) implements Type {}
+
+    record Array(Type element, int length) implements Type {}
+
+    record Slice(Type element, Type length) implements Type {}
+
+    // Positions are gone: every error about the schema is reported by an earlier stage.
+    sealed interface Declaration permits Alias, Native, Struct, Union {
+        Instance instance();
+    }
+
+    record Alias(Instance instance, Type target) implements Declaration {}
+
+    record Native(
+        Instance instance,
+        String kind,
+        int size
+    ) implements Declaration {}
+
+    record Struct(
+        Instance instance,
+        List<Field> fields
+    ) implements Declaration {}
+
+    record Field(String name, Type type) {}
+
+    record Union(
+        Instance instance,
+        List<Variant> variants,
+        Type tag
+    ) implements Declaration {}
+
+    record Variant(String name, Type type) {}
+
+    // Every instance used by the schema, each after the instances it refers to unless they
+    // refer back to it.
+    record Program(SequencedMap<Instance, Declaration> declarations) {}
+}
+
+// >--------------------------------------------------------------------- Layout
+
+// How every instance is laid out on the wire: values are written in order with no padding, so a
+// layout is just a size. A (bits N) takes whole bytes, a slice is its length followed by its
+// elements, and a union is its tag followed by the active variant.
+interface Layout {
+    // A value takes exactly `min` bytes when the size is fixed, otherwise at least `min` bytes.
+    record Size(long min, boolean fixed) {
+        @Override
+        public String toString() {
+            return fixed ? Long.toString(min) : min + "+";
+        }
+    }
+
+    record Program(SequencedMap<Mono.Instance, Size> sizes) {}
+}
+
+// >---------------------------------------------------------------------- Lexer
 
 final class SyntaxError extends RuntimeException {
 
@@ -246,22 +515,6 @@ final class Lexer {
 
 // >-------------------------------------------------------- S-expression Parser
 
-sealed interface Expr permits AtomExpr, NumberExpr, StringExpr, ListExpr {
-    TokenPos pos();
-}
-
-record AtomExpr(String name, TokenPos pos) implements Expr {}
-
-record NumberExpr(int value, TokenPos pos) implements Expr {}
-
-record StringExpr(String value, TokenPos pos) implements Expr {}
-
-record ListExpr(List<Expr> items, TokenPos pos) implements Expr {
-    ListExpr {
-        items = List.copyOf(items);
-    }
-}
-
 String exprToString(Expr expr) {
     return switch (expr) {
         case AtomExpr a -> "'" + a.name();
@@ -335,115 +588,9 @@ final class Parser {
     }
 }
 
-// >------------------------------------------------------------------ Typed AST
+// >---------------------------------------------------------------- Elaboration
 
-record Module(
-    String name,
-    String file,
-    List<Import> imports,
-    List<Declaration> declarations,
-    List<Directive> directives,
-    TokenPos pos
-) {}
-
-record Import(String module, List<Directive> directives, TokenPos pos) {}
-
-sealed interface Declaration permits Alias, Struct, Union {
-    String name();
-
-    List<String> params();
-
-    TokenPos pos();
-}
-
-record Alias(
-    String name,
-    List<String> params,
-    Type target,
-    List<Directive> directives,
-    TokenPos pos
-) implements Declaration {}
-
-record Struct(
-    String name,
-    List<String> params,
-    List<StructField> fields,
-    List<Directive> directives,
-    TokenPos pos
-) implements Declaration {}
-
-record StructField(
-    String name,
-    Type type,
-    List<Directive> directives,
-    TokenPos pos
-) {}
-
-record Union(
-    String name,
-    List<String> params,
-    List<UnionVariant> variants,
-    Type tag,
-    List<Directive> directives,
-    TokenPos pos
-) implements Declaration {}
-
-record UnionVariant(
-    String name,
-    Type type,
-    List<Directive> directives,
-    TokenPos pos
-) {}
-
-sealed interface Type
-    permits
-        RefType,
-        ParamType,
-        NumberType,
-        BytesType,
-        BitsType,
-        ArrayType,
-        SliceType
-{
-    TokenPos pos();
-}
-
-// After resolution the name is canonical: "module/name".
-record RefType(String name, List<Type> args, TokenPos pos) implements Type {}
-
-// A reference to a type parameter of the enclosing declaration, created by resolution.
-record ParamType(String name, TokenPos pos) implements Type {}
-
-// A type-level number, e.g. an array length: (array u32 4) or (numarray 4).
-record NumberType(int value, TokenPos pos) implements Type {}
-
-// The size is a NumberType or a ParamType of number kind, e.g. (bytes 4) or (bytes N).
-record BytesType(Type size, TokenPos pos) implements Type {}
-
-record BitsType(Type size, TokenPos pos) implements Type {}
-
-record ArrayType(Type element, Type size, TokenPos pos) implements Type {}
-
-record SliceType(Type element, Type size, TokenPos pos) implements Type {}
-
-sealed interface Directive
-    permits NativeDirective, PackDirective, EndianDirective, OpenDirective {}
-
-record NativeDirective(String arg, TokenPos pos) implements Directive {}
-
-record PackDirective(TokenPos pos) implements Directive {}
-
-record EndianDirective(Endian endian, TokenPos pos) implements Directive {}
-
-// On an import: bring the module's declarations into scope unqualified.
-record OpenDirective(TokenPos pos) implements Directive {}
-
-enum Endian {
-    LITTLE,
-    BIG,
-}
-
-Module elaborateModule(Expr expr, String file) throws SyntaxError {
+Ast.Module elaborateModule(Expr expr, String file) throws SyntaxError {
     if (!(expr instanceof ListExpr list) || list.items().size() < 3) {
         throw new SyntaxError("invalid module", expr.pos());
     }
@@ -469,8 +616,8 @@ Module elaborateModule(Expr expr, String file) throws SyntaxError {
     }
 
     // Imports have to come before declarations.
-    var imports = new ArrayList<Import>();
-    var declarations = new ArrayList<Declaration>();
+    var imports = new ArrayList<Ast.Import>();
+    var declarations = new ArrayList<Ast.Declaration>();
 
     for (var item : thirdList.items()) {
         if (
@@ -492,19 +639,12 @@ Module elaborateModule(Expr expr, String file) throws SyntaxError {
         }
     }
 
-    var directives = elaborateDirectives(list, 3);
+    elaborateDirectives(list, 3, "a module");
 
-    return new Module(
-        name.name(),
-        file,
-        imports,
-        declarations,
-        directives,
-        list.pos()
-    );
+    return new Ast.Module(name.name(), file, imports, declarations, list.pos());
 }
 
-Import elaborateImport(ListExpr list) throws SyntaxError {
+Ast.Import elaborateImport(ListExpr list) throws SyntaxError {
     if (list.items().size() < 2) {
         throw new SyntaxError("invalid import", list.pos());
     }
@@ -524,12 +664,20 @@ Import elaborateImport(ListExpr list) throws SyntaxError {
         throw new SyntaxError("invalid import", second.pos());
     }
 
-    var directives = elaborateDirectives(list, 2);
+    var directives = elaborateDirectives(list, 2, "an import", "#open");
+    var open = directives.containsKey("#open");
 
-    return new Import(module.name(), directives, list.pos());
+    if (open && !(directives.get("#open") instanceof AtomExpr)) {
+        throw new SyntaxError(
+            "invalid directive",
+            directives.get("#open").pos()
+        );
+    }
+
+    return new Ast.Import(module.name(), open, list.pos());
 }
 
-Declaration elaborateDeclaration(Expr expr) throws SyntaxError {
+Ast.Declaration elaborateDeclaration(Expr expr) throws SyntaxError {
     if (
         !(expr instanceof ListExpr list) ||
         list.items().isEmpty() ||
@@ -579,20 +727,51 @@ DeclarationHead elaborateDeclarationHead(Expr expr) throws SyntaxError {
     };
 }
 
-List<Directive> elaborateDirectives(
+static final Set<String> DIRECTIVES = Set.of("#native", "#open");
+
+// The items after a form's fixed part are its directives, `#name` or `(#name args...)`. Each form
+// allows only some of them, each at most once; they are returned by name for the form to read.
+Map<String, Expr> elaborateDirectives(
     ListExpr list,
-    int from
+    int from,
+    String form,
+    String... allowed
 ) throws SyntaxError {
-    var directives = new ArrayList<Directive>();
+    var directives = new HashMap<String, Expr>();
 
     for (int i = from; i < list.items().size(); i++) {
-        directives.add(elaborateDirective(list.items().get(i)));
+        var item = list.items().get(i);
+        var head =
+            item instanceof ListExpr l && !l.items().isEmpty()
+                ? l.items().getFirst()
+                : item;
+
+        if (
+            !(head instanceof AtomExpr name) ||
+            !DIRECTIVES.contains(name.name())
+        ) {
+            throw new SyntaxError("invalid directive", item.pos());
+        }
+
+        if (!List.of(allowed).contains(name.name())) {
+            throw new SyntaxError(
+                "'" + name.name() + "' is not allowed on " + form,
+                item.pos()
+            );
+        }
+
+        if (directives.putIfAbsent(name.name(), item) != null) {
+            throw new SyntaxError(
+                "duplicate '" + name.name() + "'",
+                item.pos()
+            );
+        }
     }
 
     return directives;
 }
 
-Alias elaborateAlias(ListExpr list) throws SyntaxError {
+Ast.Declaration elaborateAlias(ListExpr list) throws SyntaxError {
     if (list.items().size() < 3) {
         throw new SyntaxError("invalid type", list.pos());
     }
@@ -609,18 +788,40 @@ Alias elaborateAlias(ListExpr list) throws SyntaxError {
 
     var head = elaborateDeclarationHead(list.items().get(1));
     var target = elaborateType(list.items().get(2));
-    var directives = elaborateDirectives(list, 3);
+    var directives = elaborateDirectives(list, 3, "a type", "#native");
 
-    return new Alias(
+    if (!directives.containsKey("#native")) {
+        return new Ast.Alias(head.name(), head.params(), target, list.pos());
+    }
+
+    if (
+        !(directives.get("#native") instanceof ListExpr nativeList) ||
+        nativeList.items().size() != 2 ||
+        !(nativeList.items().get(1) instanceof AtomExpr kind)
+    ) {
+        throw new SyntaxError(
+            "invalid directive",
+            directives.get("#native").pos()
+        );
+    }
+
+    if (!(target instanceof Ast.Bytes bytes)) {
+        throw new SyntaxError(
+            "'" + head.name() + "' is #native, so it has to be (bytes N)",
+            target.pos()
+        );
+    }
+
+    return new Ast.Native(
         head.name(),
         head.params(),
-        target,
-        directives,
+        kind.name(),
+        bytes.size(),
         list.pos()
     );
 }
 
-Struct elaborateStruct(ListExpr list) throws SyntaxError {
+Ast.Struct elaborateStruct(ListExpr list) throws SyntaxError {
     if (list.items().size() < 3) {
         throw new SyntaxError("invalid struct", list.pos());
     }
@@ -642,7 +843,7 @@ Struct elaborateStruct(ListExpr list) throws SyntaxError {
         throw new SyntaxError("invalid struct", third.pos());
     }
 
-    var fields = new ArrayList<StructField>();
+    var fields = new ArrayList<Ast.Field>();
     for (var item : thirdList.items()) {
         if (!(item instanceof ListExpr fieldList)) {
             throw new SyntaxError("invalid struct field", item.pos());
@@ -652,18 +853,12 @@ Struct elaborateStruct(ListExpr list) throws SyntaxError {
         fields.add(field);
     }
 
-    var directives = elaborateDirectives(list, 3);
+    elaborateDirectives(list, 3, "a struct");
 
-    return new Struct(
-        head.name(),
-        head.params(),
-        fields,
-        directives,
-        list.pos()
-    );
+    return new Ast.Struct(head.name(), head.params(), fields, list.pos());
 }
 
-StructField elaborateStructField(ListExpr list) throws SyntaxError {
+Ast.Field elaborateStructField(ListExpr list) throws SyntaxError {
     if (list.items().size() < 2) {
         throw new SyntaxError("invalid struct field", list.pos());
     }
@@ -677,12 +872,12 @@ StructField elaborateStructField(ListExpr list) throws SyntaxError {
 
     var name = firstAtom.name();
     var type = elaborateType(second);
-    var directives = elaborateDirectives(list, 2);
+    elaborateDirectives(list, 2, "a struct field");
 
-    return new StructField(name, type, directives, list.pos());
+    return new Ast.Field(name, type, list.pos());
 }
 
-Union elaborateUnion(ListExpr list) throws SyntaxError {
+Ast.Union elaborateUnion(ListExpr list) throws SyntaxError {
     if (list.items().size() < 3) {
         throw new SyntaxError("invalid union", list.pos());
     }
@@ -704,7 +899,7 @@ Union elaborateUnion(ListExpr list) throws SyntaxError {
         throw new SyntaxError("invalid union", third.pos());
     }
 
-    var variants = new ArrayList<UnionVariant>();
+    var variants = new ArrayList<Ast.Variant>();
     for (var item : thirdList.items()) {
         if (!(item instanceof ListExpr variantList)) {
             throw new SyntaxError("invalid union variant", item.pos());
@@ -714,22 +909,12 @@ Union elaborateUnion(ListExpr list) throws SyntaxError {
         variants.add(variant);
     }
 
-    var directives = elaborateDirectives(list, 3);
+    elaborateDirectives(list, 3, "a union");
 
-    // The tag type is always u8 for now, but we may want to make it configurable in the future.
-    // It is qualified so a local declaration named u8 cannot shadow it; every module implicitly
-    // imports the prelude, which has to define the u8 type.
-    return new Union(
-        head.name(),
-        head.params(),
-        variants,
-        new RefType("prelude/u8", List.of(), list.pos()),
-        directives,
-        list.pos()
-    );
+    return new Ast.Union(head.name(), head.params(), variants, list.pos());
 }
 
-UnionVariant elaborateUnionVariant(ListExpr list) throws SyntaxError {
+Ast.Variant elaborateUnionVariant(ListExpr list) throws SyntaxError {
     if (list.items().size() < 2) {
         throw new SyntaxError("invalid union variant", list.pos());
     }
@@ -743,15 +928,15 @@ UnionVariant elaborateUnionVariant(ListExpr list) throws SyntaxError {
 
     var name = firstAtom.name();
     var type = elaborateType(second);
-    var directives = elaborateDirectives(list, 2);
+    elaborateDirectives(list, 2, "a union variant");
 
-    return new UnionVariant(name, type, directives, list.pos());
+    return new Ast.Variant(name, type, list.pos());
 }
 
-Type elaborateType(Expr expr) throws SyntaxError {
+Ast.Type elaborateType(Expr expr) throws SyntaxError {
     return switch (expr) {
-        case AtomExpr atom -> new RefType(atom.name(), List.of(), atom.pos());
-        case NumberExpr number -> new NumberType(number.value(), number.pos());
+        case AtomExpr atom -> new Ast.Ref(atom.name(), List.of(), atom.pos());
+        case NumberExpr number -> new Ast.Number(number.value(), number.pos());
         case ListExpr list -> {
             if (list.items().size() < 2) {
                 throw new SyntaxError("invalid type", list.pos());
@@ -770,14 +955,14 @@ Type elaborateType(Expr expr) throws SyntaxError {
                         throw new SyntaxError("invalid type", list.pos());
                     }
 
-                    yield new BytesType(elaborateType(second), list.pos());
+                    yield new Ast.Bytes(elaborateType(second), list.pos());
                 }
                 case "bits" -> {
                     if (list.items().size() != 2) {
                         throw new SyntaxError("invalid type", list.pos());
                     }
 
-                    yield new BitsType(elaborateType(second), list.pos());
+                    yield new Ast.Bits(elaborateType(second), list.pos());
                 }
                 case "array" -> {
                     if (list.items().size() != 3) {
@@ -787,7 +972,7 @@ Type elaborateType(Expr expr) throws SyntaxError {
                     var element = elaborateType(list.items().get(1));
                     var size = elaborateType(list.items().get(2));
 
-                    yield new ArrayType(element, size, list.pos());
+                    yield new Ast.Array(element, size, list.pos());
                 }
                 case "slice" -> {
                     if (list.items().size() != 3) {
@@ -797,83 +982,20 @@ Type elaborateType(Expr expr) throws SyntaxError {
                     var element = elaborateType(list.items().get(1));
                     var size = elaborateType(list.items().get(2));
 
-                    yield new SliceType(element, size, list.pos());
+                    yield new Ast.Slice(element, size, list.pos());
                 }
                 default -> {
-                    var args = new ArrayList<Type>();
+                    var args = new ArrayList<Ast.Type>();
 
                     for (int i = 1; i < list.items().size(); i++) {
                         args.add(elaborateType(list.items().get(i)));
                     }
 
-                    yield new RefType(type.name(), args, list.pos());
+                    yield new Ast.Ref(type.name(), args, list.pos());
                 }
             };
         }
         default -> throw new SyntaxError("invalid type", expr.pos());
-    };
-}
-
-Directive elaborateDirective(Expr expr) throws SyntaxError {
-    return switch (expr) {
-        case AtomExpr atom -> switch (atom.name()) {
-            case "#pack" -> new PackDirective(atom.pos());
-            case "#open" -> new OpenDirective(atom.pos());
-            default -> throw new SyntaxError("invalid directive", atom.pos());
-        };
-        case ListExpr list -> {
-            if (list.items().size() < 2) {
-                throw new SyntaxError("invalid directive", list.pos());
-            }
-
-            var first = list.items().get(0);
-            var second = list.items().get(1);
-
-            if (!(first instanceof AtomExpr directive)) {
-                throw new SyntaxError("invalid directive", first.pos());
-            }
-
-            yield switch (directive.name()) {
-                case "#native" -> {
-                    if (!(second instanceof AtomExpr arg)) {
-                        throw new SyntaxError(
-                            "invalid directive",
-                            second.pos()
-                        );
-                    }
-
-                    yield new NativeDirective(arg.name(), list.pos());
-                }
-                case "#endian" -> {
-                    if (!(second instanceof AtomExpr arg)) {
-                        throw new SyntaxError(
-                            "invalid directive",
-                            second.pos()
-                        );
-                    }
-
-                    yield switch (arg.name()) {
-                        case "little" -> new EndianDirective(
-                            Endian.LITTLE,
-                            list.pos()
-                        );
-                        case "big" -> new EndianDirective(
-                            Endian.BIG,
-                            list.pos()
-                        );
-                        default -> throw new SyntaxError(
-                            "invalid directive",
-                            arg.pos()
-                        );
-                    };
-                }
-                default -> throw new SyntaxError(
-                    "invalid directive",
-                    directive.pos()
-                );
-            };
-        }
-        default -> throw new SyntaxError("invalid directive", expr.pos());
     };
 }
 
@@ -886,13 +1008,13 @@ final class ModuleLoader {
     private final Path directory;
     private final Set<String> loaded = new HashSet<>();
     private final List<String> stack = new ArrayList<>();
-    private final List<Module> order = new ArrayList<>();
+    private final List<Ast.Module> order = new ArrayList<>();
 
     ModuleLoader(Path directory) {
         this.directory = directory;
     }
 
-    List<Module> loadFile(Path file) throws IOException {
+    List<Ast.Module> loadFile(Path file) throws IOException {
         var fileName = file.getFileName().toString();
         var name = fileName.endsWith(".bajt")
             ? fileName.substring(0, fileName.length() - 5)
@@ -901,7 +1023,7 @@ final class ModuleLoader {
         return order;
     }
 
-    List<Module> loadSource(
+    List<Ast.Module> loadSource(
         String source,
         String sourceName
     ) throws IOException {
@@ -918,7 +1040,7 @@ final class ModuleLoader {
         String sourceName,
         String expectedName
     ) throws IOException {
-        Module module;
+        Ast.Module module;
 
         try {
             module = elaborateModule(
@@ -954,7 +1076,7 @@ final class ModuleLoader {
 
     // Every module except the prelude itself gets an implicit (import prelude #open). An explicit
     // import of the prelude is left as written.
-    private static Module withPrelude(Module module) {
+    private static Ast.Module withPrelude(Ast.Module module) {
         if (
             module.name().equals(PRELUDE) ||
             module
@@ -965,27 +1087,22 @@ final class ModuleLoader {
             return module;
         }
 
-        var prelude = new Import(
-            PRELUDE,
-            List.of(new OpenDirective(module.pos())),
-            module.pos()
-        );
+        var prelude = new Ast.Import(PRELUDE, true, module.pos());
 
-        var imports = new ArrayList<Import>();
+        var imports = new ArrayList<Ast.Import>();
         imports.add(prelude);
         imports.addAll(module.imports());
 
-        return new Module(
+        return new Ast.Module(
             module.name(),
             module.file(),
             imports,
             module.declarations(),
-            module.directives(),
             module.pos()
         );
     }
 
-    private void loadImport(Import imp) throws IOException {
+    private void loadImport(Ast.Import imp) throws IOException {
         var name = imp.module();
 
         if (loaded.contains(name)) {
@@ -1018,11 +1135,10 @@ final class ModuleLoader {
 
 // >---------------------------------------------------------- Symbol Resolution
 
-record Program(List<Module> modules, Map<String, Declaration> declarations) {}
-
 record Scope(
+    CanonicalName self,
     Set<String> imported,
-    Map<String, String> names,
+    Map<String, CanonicalName> names,
     Set<String> params
 ) {}
 
@@ -1035,10 +1151,11 @@ final class Resolver {
         "slice"
     );
 
-    private final Map<String, Module> modules = new HashMap<>();
-    private final Map<String, Declaration> declarations = new HashMap<>();
+    private final Map<String, Ast.Module> modules = new HashMap<>();
+    private final Map<CanonicalName, Ast.Declaration> declarations =
+        new HashMap<>();
 
-    Program resolve(List<Module> input) {
+    Resolved.Program resolve(List<Ast.Module> input) {
         for (var module : input) {
             try {
                 collect(module);
@@ -1047,32 +1164,34 @@ final class Resolver {
             }
         }
 
-        var resolved = new ArrayList<Module>();
-        var table = new LinkedHashMap<String, Declaration>();
+        var resolvedModules = new LinkedHashMap<String, Resolved.Module>();
+        var resolved = new LinkedHashMap<CanonicalName, Resolved.Declaration>();
 
         for (var module : input) {
-            try {
-                var result = resolveModule(module);
-                resolved.add(result);
+            resolvedModules.put(
+                module.name(),
+                new Resolved.Module(module.name(), module.file())
+            );
 
-                for (var decl : result.declarations()) {
-                    table.put(result.name() + "/" + decl.name(), decl);
+            try {
+                for (var decl : resolveModule(module)) {
+                    resolved.put(decl.name(), decl);
                 }
             } catch (SyntaxError error) {
                 throw error.inFile(module.file());
             }
         }
 
-        return new Program(resolved, table);
+        return new Resolved.Program(resolvedModules, resolved);
     }
 
-    private void collect(Module module) {
+    private void collect(Ast.Module module) {
         modules.put(module.name(), module);
 
         for (var decl : module.declarations()) {
             checkName(decl.name(), decl.pos());
 
-            var canonical = module.name() + "/" + decl.name();
+            var canonical = new CanonicalName(module.name(), decl.name());
 
             if (declarations.putIfAbsent(canonical, decl) != null) {
                 throw new SyntaxError(
@@ -1097,12 +1216,11 @@ final class Resolver {
     }
 
     private void bind(
-        Map<String, String> names,
-        String name,
-        String canonical,
+        Map<String, CanonicalName> names,
+        CanonicalName canonical,
         TokenPos pos
     ) {
-        var existing = names.putIfAbsent(name, canonical);
+        var existing = names.putIfAbsent(canonical.name(), canonical);
 
         if (existing != null) {
             throw new SyntaxError(
@@ -1112,17 +1230,16 @@ final class Resolver {
         }
     }
 
-    private Module resolveModule(Module module) {
+    private List<Resolved.Declaration> resolveModule(Ast.Module module) {
         var imported = new HashSet<String>();
-        var names = new HashMap<String, String>();
+        var names = new HashMap<String, CanonicalName>();
 
         imported.add(module.name());
 
         for (var decl : module.declarations()) {
             bind(
                 names,
-                decl.name(),
-                module.name() + "/" + decl.name(),
+                new CanonicalName(module.name(), decl.name()),
                 decl.pos()
             );
         }
@@ -1135,24 +1252,18 @@ final class Resolver {
                 );
             }
 
-            if (
-                imp
-                    .directives()
-                    .stream()
-                    .anyMatch(d -> d instanceof OpenDirective)
-            ) {
+            if (imp.open()) {
                 for (var decl : modules.get(imp.module()).declarations()) {
                     bind(
                         names,
-                        decl.name(),
-                        imp.module() + "/" + decl.name(),
+                        new CanonicalName(imp.module(), decl.name()),
                         imp.pos()
                     );
                 }
             }
         }
 
-        var resolved = new ArrayList<Declaration>();
+        var resolved = new ArrayList<Resolved.Declaration>();
 
         for (var decl : module.declarations()) {
             var params = new HashSet<String>();
@@ -1179,99 +1290,105 @@ final class Resolver {
                 }
             }
 
-            resolved.add(
-                resolveDeclaration(decl, new Scope(imported, names, params))
-            );
+            var self = new CanonicalName(module.name(), decl.name());
+            var scope = new Scope(self, imported, names, params);
+            resolved.add(resolveDeclaration(decl, scope));
         }
 
-        return new Module(
-            module.name(),
-            module.file(),
-            module.imports(),
-            resolved,
-            module.directives(),
-            module.pos()
-        );
+        return resolved;
     }
 
-    private Declaration resolveDeclaration(Declaration decl, Scope scope) {
+    private Resolved.Declaration resolveDeclaration(
+        Ast.Declaration decl,
+        Scope scope
+    ) {
         return switch (decl) {
-            case Alias a -> new Alias(
-                a.name(),
+            case Ast.Alias a -> new Resolved.Alias(
+                scope.self(),
                 a.params(),
                 resolveType(a.target(), scope),
-                a.directives(),
                 a.pos()
             );
-            case Struct s -> new Struct(
-                s.name(),
+            case Ast.Native n -> new Resolved.Native(
+                scope.self(),
+                n.params(),
+                n.kind(),
+                resolveType(n.size(), scope),
+                n.pos()
+            );
+            case Ast.Struct s -> new Resolved.Struct(
+                scope.self(),
                 s.params(),
                 s
                     .fields()
                     .stream()
                     .map(f ->
-                        new StructField(
+                        new Resolved.Field(
                             f.name(),
                             resolveType(f.type(), scope),
-                            f.directives(),
                             f.pos()
                         )
                     )
                     .toList(),
-                s.directives(),
                 s.pos()
             );
-            case Union u -> new Union(
-                u.name(),
+            // Every module implicitly imports the prelude, which has to define u8. The tag is
+            // written qualified, so a local declaration named u8 cannot shadow it.
+            case Ast.Union u -> new Resolved.Union(
+                scope.self(),
                 u.params(),
                 u
                     .variants()
                     .stream()
                     .map(v ->
-                        new UnionVariant(
+                        new Resolved.Variant(
                             v.name(),
                             resolveType(v.type(), scope),
-                            v.directives(),
                             v.pos()
                         )
                     )
                     .toList(),
-                resolveType(u.tag(), scope),
-                u.directives(),
+                resolveRef(
+                    new Ast.Ref(
+                        ModuleLoader.PRELUDE + "/u8",
+                        List.of(),
+                        u.pos()
+                    ),
+                    scope
+                ),
                 u.pos()
             );
         };
     }
 
-    private Type resolveType(Type type, Scope scope) {
+    private Resolved.Type resolveType(Ast.Type type, Scope scope) {
         return switch (type) {
-            case RefType r -> resolveRef(r, scope);
-            case ArrayType a -> new ArrayType(
+            case Ast.Ref r -> resolveRef(r, scope);
+            case Ast.Array a -> new Resolved.Array(
                 resolveType(a.element(), scope),
                 resolveType(a.size(), scope),
                 a.pos()
             );
-            case SliceType s -> new SliceType(
+            case Ast.Slice s -> new Resolved.Slice(
                 resolveType(s.element(), scope),
                 resolveType(s.size(), scope),
                 s.pos()
             );
-            case BytesType b -> new BytesType(
+            case Ast.Bytes b -> new Resolved.Bytes(
                 resolveType(b.size(), scope),
                 b.pos()
             );
-            case BitsType b -> new BitsType(
+            case Ast.Bits b -> new Resolved.Bits(
                 resolveType(b.size(), scope),
                 b.pos()
             );
-            case ParamType p -> p;
-            case NumberType n -> n;
+            case Ast.Number n -> new Resolved.Number(n.value(), n.pos());
         };
     }
 
-    private Type resolveRef(RefType ref, Scope scope) {
+    private Resolved.Type resolveRef(Ast.Ref ref, Scope scope) {
         var name = ref.name();
-        String canonical;
+        CanonicalName canonical;
 
         if (scope.params().contains(name)) {
             if (!ref.args().isEmpty()) {
@@ -1281,22 +1398,24 @@ final class Resolver {
                 );
             }
 
-            return new ParamType(name, ref.pos());
+            return new Resolved.Param(name, ref.pos());
         } else if (name.contains("/")) {
-            var module = name.substring(0, name.indexOf('/'));
+            var slash = name.indexOf('/');
+            canonical = new CanonicalName(
+                name.substring(0, slash),
+                name.substring(slash + 1)
+            );
 
-            if (!scope.imported().contains(module)) {
+            if (!scope.imported().contains(canonical.module())) {
                 throw new SyntaxError(
-                    "module '" + module + "' is not imported",
+                    "module '" + canonical.module() + "' is not imported",
                     ref.pos()
                 );
             }
 
-            if (!declarations.containsKey(name)) {
+            if (!declarations.containsKey(canonical)) {
                 throw new SyntaxError("unknown type '" + name + "'", ref.pos());
             }
-
-            canonical = name;
         } else {
             canonical = scope.names().get(name);
 
@@ -1325,7 +1444,7 @@ final class Resolver {
             .map(arg -> resolveType(arg, scope))
             .toList();
 
-        return new RefType(canonical, args, ref.pos());
+        return new Resolved.Ref(canonical, args, ref.pos());
     }
 }
 
@@ -1336,15 +1455,15 @@ final class KindChecker {
     private static final int TYPE = 0,
         NUMBER = 1;
 
-    private final Map<String, Integer> bases = new HashMap<>();
+    private final Map<CanonicalName, Integer> bases = new HashMap<>();
     private int[] parent;
 
-    void check(Program program) {
+    void check(Resolved.Program program) {
         int next = 2;
 
-        for (var entry : program.declarations().entrySet()) {
-            bases.put(entry.getKey(), next);
-            next += entry.getValue().params().size();
+        for (var decl : program.declarations().values()) {
+            bases.put(decl.name(), next);
+            next += decl.params().size();
         }
 
         parent = new int[next];
@@ -1353,33 +1472,34 @@ final class KindChecker {
             parent[i] = i;
         }
 
-        for (var module : program.modules()) {
+        for (var decl : program.declarations().values()) {
             try {
-                for (var decl : module.declarations()) {
-                    checkDeclaration(module.name() + "/" + decl.name(), decl);
-                }
+                checkDeclaration(decl);
             } catch (SyntaxError e) {
-                throw e.inFile(module.file());
+                throw e.inFile(
+                    program.modules().get(decl.name().module()).file()
+                );
             }
         }
     }
 
-    private void checkDeclaration(String canonical, Declaration decl) {
+    private void checkDeclaration(Resolved.Declaration decl) {
         var params = new HashMap<String, Integer>();
-        int base = bases.get(canonical);
+        int base = bases.get(decl.name());
 
         for (int i = 0; i < decl.params().size(); i++) {
             params.put(decl.params().get(i), base + i);
         }
 
         switch (decl) {
-            case Alias a -> expect(a.target(), TYPE, params);
-            case Struct s -> {
+            case Resolved.Alias a -> expect(a.target(), TYPE, params);
+            case Resolved.Native n -> expect(n.size(), NUMBER, params);
+            case Resolved.Struct s -> {
                 for (var field : s.fields()) {
                     expect(field.type(), TYPE, params);
                 }
             }
-            case Union u -> {
+            case Resolved.Union u -> {
                 for (var variant : u.variants()) {
                     expect(variant.type(), TYPE, params);
                 }
@@ -1389,11 +1509,15 @@ final class KindChecker {
         }
     }
 
-    private void expect(Type type, int expected, Map<String, Integer> params) {
+    private void expect(
+        Resolved.Type type,
+        int expected,
+        Map<String, Integer> params
+    ) {
         switch (type) {
-            case ParamType p -> unify(expected, params.get(p.name()), p);
-            case NumberType n -> unify(expected, NUMBER, n);
-            case RefType r -> {
+            case Resolved.Param p -> unify(expected, params.get(p.name()), p);
+            case Resolved.Number n -> unify(expected, NUMBER, n);
+            case Resolved.Ref r -> {
                 unify(expected, TYPE, r);
                 int base = bases.get(r.name());
 
@@ -1401,20 +1525,20 @@ final class KindChecker {
                     expect(r.args().get(i), base + i, params);
                 }
             }
-            case BytesType b -> {
+            case Resolved.Bytes b -> {
                 unify(expected, TYPE, b);
                 expect(b.size(), NUMBER, params);
             }
-            case BitsType b -> {
+            case Resolved.Bits b -> {
                 unify(expected, TYPE, b);
                 expect(b.size(), NUMBER, params);
             }
-            case ArrayType a -> {
+            case Resolved.Array a -> {
                 unify(expected, TYPE, a);
                 expect(a.element(), TYPE, params);
                 expect(a.size(), NUMBER, params);
             }
-            case SliceType s -> {
+            case Resolved.Slice s -> {
                 unify(expected, TYPE, s);
                 expect(s.element(), TYPE, params);
                 expect(s.size(), TYPE, params);
@@ -1431,7 +1555,7 @@ final class KindChecker {
         return node;
     }
 
-    private void unify(int expected, int actual, Type at) {
+    private void unify(int expected, int actual, Resolved.Type at) {
         int a = find(expected);
         int b = find(actual);
 
@@ -1441,7 +1565,7 @@ final class KindChecker {
 
         if (a <= NUMBER && b <= NUMBER) {
             var got =
-                at instanceof ParamType p
+                at instanceof Resolved.Param p
                     ? "type parameter '" +
                       p.name() +
                       "', which is " +
@@ -1468,91 +1592,18 @@ final class KindChecker {
 
 // >--------------------------------------------------------- Monomorphization
 
-sealed interface MArg permits MType, MNumber {}
-
-sealed interface MType
-    extends MArg
-    permits MRef, MBytes, MBits, MArray, MSlice {}
-
-record MNumber(int value) implements MArg {}
-
-record Instance(String name, List<MArg> args) {
-    Instance {
-        args = List.copyOf(args);
-    }
-}
-
-record MRef(Instance instance) implements MType {}
-
-record MBytes(int size) implements MType {}
-
-record MBits(int size) implements MType {}
-
-record MArray(MType element, int length) implements MType {}
-
-record MSlice(MType element, MType length) implements MType {}
-
-sealed interface MDeclaration permits MAlias, MStruct, MUnion {
-    Instance instance();
-
-    TokenPos pos();
-}
-
-record MAlias(
-    Instance instance,
-    MType target,
-    List<Directive> directives,
-    TokenPos pos
-) implements MDeclaration {}
-
-record MStruct(
-    Instance instance,
-    List<MStructField> fields,
-    List<Directive> directives,
-    TokenPos pos
-) implements MDeclaration {}
-
-record MStructField(
-    String name,
-    MType type,
-    List<Directive> directives,
-    TokenPos pos
-) {}
-
-record MUnion(
-    Instance instance,
-    List<MUnionVariant> variants,
-    MType tag,
-    List<Directive> directives,
-    TokenPos pos
-) implements MDeclaration {}
-
-record MUnionVariant(
-    String name,
-    MType type,
-    List<Directive> directives,
-    TokenPos pos
-) {}
-
-// Module directives are kept by module name, as instances no longer belong to a module; the
-// directives of each instance's own declaration stay on the instance.
-record MProgram(
-    List<MDeclaration> declarations,
-    Map<String, List<Directive>> moduleDirectives
-) {}
-
-String monoToString(MArg arg) {
+String monoToString(Mono.Arg arg) {
     return switch (arg) {
-        case MNumber n -> Integer.toString(n.value());
-        case MRef r -> instanceToString(r.instance());
-        case MBytes b -> "(bytes " + b.size() + ")";
-        case MBits b -> "(bits " + b.size() + ")";
-        case MArray a -> "(array " +
+        case Mono.Number n -> Integer.toString(n.value());
+        case Mono.Ref r -> instanceToString(r.instance());
+        case Mono.Bytes b -> "(bytes " + b.size() + ")";
+        case Mono.Bits b -> "(bits " + b.size() + ")";
+        case Mono.Array a -> "(array " +
             monoToString(a.element()) +
             " " +
             a.length() +
             ")";
-        case MSlice s -> "(slice " +
+        case Mono.Slice s -> "(slice " +
             monoToString(s.element()) +
             " " +
             monoToString(s.length()) +
@@ -1560,9 +1611,9 @@ String monoToString(MArg arg) {
     };
 }
 
-String instanceToString(Instance instance) {
+String instanceToString(Mono.Instance instance) {
     if (instance.args().isEmpty()) {
-        return instance.name();
+        return instance.name().toString();
     }
 
     return instance
@@ -1576,41 +1627,29 @@ final class Monomorphizer {
 
     static final int MAX_SIZE = 256;
 
-    private final Program program;
-    private final Map<String, String> files = new HashMap<>();
-    private final Map<Instance, MDeclaration> done = new LinkedHashMap<>();
-    private final List<Instance> stack = new ArrayList<>();
+    private final Resolved.Program program;
+    private final SequencedMap<Mono.Instance, Mono.Declaration> done =
+        new LinkedHashMap<>();
+    private final List<Mono.Instance> stack = new ArrayList<>();
 
-    Monomorphizer(Program program) {
+    Monomorphizer(Resolved.Program program) {
         this.program = program;
-
-        for (var module : program.modules()) {
-            for (var decl : module.declarations()) {
-                files.put(module.name() + "/" + decl.name(), module.file());
-            }
-        }
     }
 
-    MProgram monomorphize() {
-        for (var entry : program.declarations().entrySet()) {
-            if (entry.getValue().params().isEmpty()) {
+    Mono.Program monomorphize() {
+        for (var decl : program.declarations().values()) {
+            if (decl.params().isEmpty()) {
                 instantiate(
-                    new Instance(entry.getKey(), List.of()),
-                    entry.getValue().pos()
+                    new Mono.Instance(decl.name(), List.of()),
+                    decl.pos()
                 );
             }
         }
 
-        var moduleDirectives = new LinkedHashMap<String, List<Directive>>();
-
-        for (var module : program.modules()) {
-            moduleDirectives.put(module.name(), module.directives());
-        }
-
-        return new MProgram(List.copyOf(done.values()), moduleDirectives);
+        return new Mono.Program(done);
     }
 
-    private void instantiate(Instance instance, TokenPos at) {
+    private void instantiate(Mono.Instance instance, TokenPos at) {
         if (
             instance
                 .args()
@@ -1631,7 +1670,7 @@ final class Monomorphizer {
         }
 
         var decl = program.declarations().get(instance.name());
-        var env = new HashMap<String, MArg>();
+        var env = new HashMap<String, Mono.Arg>();
 
         for (int i = 0; i < decl.params().size(); i++) {
             env.put(decl.params().get(i), instance.args().get(i));
@@ -1642,20 +1681,22 @@ final class Monomorphizer {
         try {
             done.put(instance, instantiateDeclaration(instance, decl, env));
         } catch (SyntaxError e) {
-            throw e.inFile(files.get(instance.name()));
+            throw e.inFile(
+                program.modules().get(instance.name().module()).file()
+            );
         } finally {
             stack.removeLast();
         }
     }
 
-    private static int size(MArg arg) {
+    private static int size(Mono.Arg arg) {
         return switch (arg) {
-            case MNumber _ -> 1;
-            case MBytes _ -> 1;
-            case MBits _ -> 1;
-            case MArray a -> 1 + size(a.element());
-            case MSlice s -> 1 + size(s.element()) + size(s.length());
-            case MRef r -> 1 +
+            case Mono.Number _ -> 1;
+            case Mono.Bytes _ -> 1;
+            case Mono.Bits _ -> 1;
+            case Mono.Array a -> 1 + size(a.element());
+            case Mono.Slice s -> 1 + size(s.element()) + size(s.length());
+            case Mono.Ref r -> 1 +
                 r
                     .instance()
                     .args()
@@ -1665,68 +1706,55 @@ final class Monomorphizer {
         };
     }
 
-    private MDeclaration instantiateDeclaration(
-        Instance instance,
-        Declaration decl,
-        Map<String, MArg> env
+    private Mono.Declaration instantiateDeclaration(
+        Mono.Instance instance,
+        Resolved.Declaration decl,
+        Map<String, Mono.Arg> env
     ) {
         return switch (decl) {
-            case Alias a -> new MAlias(
+            case Resolved.Alias a -> new Mono.Alias(
                 instance,
-                monoType(a.target(), env),
-                a.directives(),
-                a.pos()
+                monoType(a.target(), env)
             );
-            case Struct s -> new MStruct(
+            case Resolved.Native n -> new Mono.Native(
+                instance,
+                n.kind(),
+                monoNumber(n.size(), env)
+            );
+            case Resolved.Struct s -> new Mono.Struct(
                 instance,
                 s
                     .fields()
                     .stream()
-                    .map(f ->
-                        new MStructField(
-                            f.name(),
-                            monoType(f.type(), env),
-                            f.directives(),
-                            f.pos()
-                        )
-                    )
-                    .toList(),
-                s.directives(),
-                s.pos()
+                    .map(f -> new Mono.Field(f.name(), monoType(f.type(), env)))
+                    .toList()
             );
-            case Union u -> new MUnion(
+            case Resolved.Union u -> new Mono.Union(
                 instance,
                 u
                     .variants()
                     .stream()
                     .map(v ->
-                        new MUnionVariant(
-                            v.name(),
-                            monoType(v.type(), env),
-                            v.directives(),
-                            v.pos()
-                        )
+                        new Mono.Variant(v.name(), monoType(v.type(), env))
                     )
                     .toList(),
-                monoType(u.tag(), env),
-                u.directives(),
-                u.pos()
+                monoType(u.tag(), env)
             );
         };
     }
 
-    private MArg monoArg(Type type, Map<String, MArg> env) {
+    private Mono.Arg monoArg(Resolved.Type type, Map<String, Mono.Arg> env) {
         return switch (type) {
-            case NumberType n -> new MNumber(n.value());
-            case ParamType p -> env.get(p.name());
+            case Resolved.Number n -> new Mono.Number(n.value());
+            case Resolved.Param p -> env.get(p.name());
             default -> monoType(type, env);
         };
     }
 
-    private MType monoType(Type type, Map<String, MArg> env) {
+    private Mono.Type monoType(Resolved.Type type, Map<String, Mono.Arg> env) {
         return switch (type) {
-            case RefType r -> {
-                var instance = new Instance(
+            case Resolved.Ref r -> {
+                var instance = new Mono.Instance(
                     r.name(),
                     r
                         .args()
@@ -1735,20 +1763,20 @@ final class Monomorphizer {
                         .toList()
                 );
                 instantiate(instance, r.pos());
-                yield new MRef(instance);
+                yield new Mono.Ref(instance);
             }
-            case BytesType b -> new MBytes(monoNumber(b.size(), env));
-            case BitsType b -> new MBits(monoNumber(b.size(), env));
-            case ArrayType a -> new MArray(
+            case Resolved.Bytes b -> new Mono.Bytes(monoNumber(b.size(), env));
+            case Resolved.Bits b -> new Mono.Bits(monoNumber(b.size(), env));
+            case Resolved.Array a -> new Mono.Array(
                 monoType(a.element(), env),
                 monoNumber(a.size(), env)
             );
-            case SliceType s -> new MSlice(
+            case Resolved.Slice s -> new Mono.Slice(
                 monoType(s.element(), env),
                 monoType(s.size(), env)
             );
-            case ParamType p -> {
-                if (!(env.get(p.name()) instanceof MType t)) {
+            case Resolved.Param p -> {
+                if (!(env.get(p.name()) instanceof Mono.Type t)) {
                     throw new IllegalStateException(
                         "number parameter '" + p.name() + "' used as a type"
                     );
@@ -1756,18 +1784,290 @@ final class Monomorphizer {
 
                 yield t;
             }
-            case NumberType n -> throw new IllegalStateException(
+            case Resolved.Number n -> throw new IllegalStateException(
                 "number " + n.value() + " used as a type"
             );
         };
     }
 
-    private int monoNumber(Type type, Map<String, MArg> env) {
-        if (!(monoArg(type, env) instanceof MNumber n)) {
+    private int monoNumber(Resolved.Type type, Map<String, Mono.Arg> env) {
+        if (!(monoArg(type, env) instanceof Mono.Number n)) {
             throw new IllegalStateException("type used as a number");
         }
 
         return n.value();
+    }
+}
+
+// >---------------------------------------------------------- Layout Generation
+
+final class LayoutError extends RuntimeException {
+
+    LayoutError(String message) {
+        super(message);
+    }
+}
+
+String layoutToString(Layout.Program layout) {
+    return layout
+        .sizes()
+        .entrySet()
+        .stream()
+        .map(e -> instanceToString(e.getKey()) + " " + e.getValue())
+        .collect(Collectors.joining("\n"));
+}
+
+final class LayoutCalculator {
+
+    // The minimum size of a type with no finite value, e.g. a struct that contains itself.
+    private static final long INFINITE = Long.MAX_VALUE;
+
+    private final Mono.Program program;
+    private final Map<Mono.Instance, Long> mins = new HashMap<>();
+    private final Map<Mono.Instance, Boolean> fixed = new HashMap<>();
+
+    LayoutCalculator(Mono.Program program) {
+        this.program = program;
+    }
+
+    Layout.Program calculate() {
+        var decls = program.declarations().values();
+
+        for (var decl : decls) {
+            if (decl instanceof Mono.Union u && u.variants().isEmpty()) {
+                throw error(u, "has no variants");
+            }
+        }
+
+        // Types can be recursive, so sizes are fixpoints. The minimum sizes start at infinite and
+        // shrink until they settle; whatever stays infinite has no finite value.
+        for (var decl : decls) {
+            mins.put(decl.instance(), INFINITE);
+        }
+
+        for (boolean changed = true; changed; ) {
+            changed = false;
+
+            for (var decl : decls) {
+                long min;
+
+                try {
+                    min = min(decl);
+                } catch (ArithmeticException e) {
+                    throw error(decl, "is too large to lay out");
+                }
+
+                if (min < mins.get(decl.instance())) {
+                    mins.put(decl.instance(), min);
+                    changed = true;
+                }
+            }
+        }
+
+        for (var decl : decls) {
+            if (mins.get(decl.instance()) == INFINITE) {
+                throw error(
+                    decl,
+                    "contains itself with nothing to end it, so no value of it is finite"
+                );
+            }
+        }
+
+        // Every type starts out fixed and stops being fixed once a part of it is not.
+        for (var decl : decls) {
+            fixed.put(decl.instance(), true);
+        }
+
+        for (boolean changed = true; changed; ) {
+            changed = false;
+
+            for (var decl : decls) {
+                if (fixed.get(decl.instance()) && !fixed(decl)) {
+                    fixed.put(decl.instance(), false);
+                    changed = true;
+                }
+            }
+        }
+
+        for (var decl : decls) {
+            check(decl);
+        }
+
+        var sizes = new LinkedHashMap<Mono.Instance, Layout.Size>();
+
+        for (var decl : decls) {
+            var instance = decl.instance();
+            sizes.put(
+                instance,
+                new Layout.Size(mins.get(instance), fixed.get(instance))
+            );
+        }
+
+        return new Layout.Program(sizes);
+    }
+
+    private long min(Mono.Declaration decl) {
+        return switch (decl) {
+            case Mono.Alias a -> min(a.target());
+            case Mono.Native n -> n.size();
+            case Mono.Struct s -> s.fields()
+                .stream()
+                .mapToLong(f -> min(f.type()))
+                .reduce(0, LayoutCalculator::add);
+            case Mono.Union u -> add(
+                min(u.tag()),
+                u
+                    .variants()
+                    .stream()
+                    .mapToLong(v -> min(v.type()))
+                    .min()
+                    .orElseThrow()
+            );
+        };
+    }
+
+    private long min(Mono.Type type) {
+        return switch (type) {
+            case Mono.Ref r -> mins.get(r.instance());
+            case Mono.Bytes b -> b.size();
+            case Mono.Bits b -> bytes(b);
+            case Mono.Array a -> a.length() == 0
+                ? 0
+                : multiply(min(a.element()), a.length());
+            // An empty slice is just its length.
+            case Mono.Slice s -> min(s.length());
+        };
+    }
+
+    private boolean fixed(Mono.Declaration decl) {
+        return switch (decl) {
+            case Mono.Alias a -> fixed(a.target());
+            case Mono.Native _ -> true;
+            case Mono.Struct s -> s.fields()
+                .stream()
+                .allMatch(f -> fixed(f.type()));
+            case Mono.Union u -> fixed(u.tag()) &&
+                u
+                    .variants()
+                    .stream()
+                    .allMatch(v -> fixed(v.type())) &&
+                u
+                    .variants()
+                    .stream()
+                    .mapToLong(v -> min(v.type()))
+                    .distinct()
+                    .count() == 1;
+        };
+    }
+
+    private boolean fixed(Mono.Type type) {
+        return switch (type) {
+            case Mono.Ref r -> fixed.get(r.instance());
+            case Mono.Bytes _ -> true;
+            case Mono.Bits _ -> true;
+            case Mono.Array a -> a.length() == 0 || fixed(a.element());
+            case Mono.Slice _ -> false;
+        };
+    }
+
+    private void check(Mono.Declaration decl) {
+        switch (decl) {
+            case Mono.Alias a -> check(decl, a.target());
+            case Mono.Native _ -> {
+            }
+            case Mono.Struct s -> {
+                for (var field : s.fields()) {
+                    check(decl, field.type());
+                }
+            }
+            case Mono.Union u -> {
+                var tag = unsigned(u.tag());
+
+                if (tag == null) {
+                    throw error(
+                        u,
+                        "has a tag that is not an unsigned integer: " +
+                            monoToString(u.tag())
+                    );
+                }
+
+                if (
+                    tag.size() < 8 &&
+                    u.variants().size() > 1L << (8 * tag.size())
+                ) {
+                    throw error(
+                        u,
+                        "has " +
+                            u.variants().size() +
+                            " variants, more than its tag " +
+                            monoToString(u.tag()) +
+                            " can count"
+                    );
+                }
+
+                for (var variant : u.variants()) {
+                    check(decl, variant.type());
+                }
+            }
+        }
+    }
+
+    private void check(Mono.Declaration owner, Mono.Type type) {
+        switch (type) {
+            case Mono.Array a -> check(owner, a.element());
+            case Mono.Slice s -> {
+                if (unsigned(s.length()) == null) {
+                    throw error(
+                        owner,
+                        "has a slice whose length is not an unsigned integer: " +
+                            monoToString(s.length())
+                    );
+                }
+
+                check(owner, s.element());
+            }
+            case Mono.Ref _ -> {
+            }
+            case Mono.Bytes _ -> {
+            }
+            case Mono.Bits _ -> {
+            }
+        }
+    }
+
+    // The unsigned native a type stands for, through any aliases, or null if it is not one.
+    private Mono.Native unsigned(Mono.Type type) {
+        while (
+            type instanceof Mono.Ref r &&
+            program.declarations().get(r.instance()) instanceof Mono.Alias a
+        ) {
+            type = a.target();
+        }
+
+        return type instanceof Mono.Ref r &&
+            program.declarations().get(r.instance()) instanceof Mono.Native n &&
+            n.kind().equals("unsigned")
+            ? n
+            : null;
+    }
+
+    private static long bytes(Mono.Bits bits) {
+        return (bits.size() + 7L) / 8;
+    }
+
+    // Infinite stays infinite, and a finite size that overflows throws.
+    private static long add(long a, long b) {
+        return a == INFINITE || b == INFINITE ? INFINITE : Math.addExact(a, b);
+    }
+
+    private static long multiply(long a, long n) {
+        return a == INFINITE ? INFINITE : Math.multiplyExact(a, n);
+    }
+
+    private LayoutError error(Mono.Declaration decl, String message) {
+        return new LayoutError(
+            "'" + instanceToString(decl.instance()) + "' " + message
+        );
     }
 }
 
@@ -1884,10 +2184,8 @@ final class NameMangler {
     }
 
     // The words of an instance name, mangled from its arguments, e.g. `pair u16 text`.
-    static List<String> words(Instance instance) {
-        var out = new ArrayList<>(
-            words(instance.name().substring(instance.name().indexOf('/') + 1))
-        );
+    static List<String> words(Mono.Instance instance) {
+        var out = new ArrayList<>(words(instance.name().name()));
 
         for (var arg : instance.args()) {
             argWords(arg, out);
@@ -1896,22 +2194,22 @@ final class NameMangler {
         return out;
     }
 
-    private static void argWords(MArg arg, List<String> out) {
+    private static void argWords(Mono.Arg arg, List<String> out) {
         switch (arg) {
-            case MNumber n -> out.add(Integer.toString(n.value()));
-            case MRef r -> out.addAll(words(r.instance()));
-            case MBytes b -> out.addAll(
+            case Mono.Number n -> out.add(Integer.toString(n.value()));
+            case Mono.Ref r -> out.addAll(words(r.instance()));
+            case Mono.Bytes b -> out.addAll(
                 List.of("bytes", Integer.toString(b.size()))
             );
-            case MBits b -> out.addAll(
+            case Mono.Bits b -> out.addAll(
                 List.of("bits", Integer.toString(b.size()))
             );
-            case MArray a -> {
+            case Mono.Array a -> {
                 out.add("array");
                 argWords(a.element(), out);
                 out.add(Integer.toString(a.length()));
             }
-            case MSlice s -> {
+            case Mono.Slice s -> {
                 out.add("slice");
                 argWords(s.element(), out);
             }
@@ -1919,7 +2217,7 @@ final class NameMangler {
     }
 
     List<String> memberNames(
-        Instance owner,
+        Mono.Instance owner,
         List<String> members,
         Set<String> reserved
     ) {
@@ -1950,42 +2248,16 @@ final class NameMangler {
     }
 }
 
-String moduleOf(Instance instance) {
-    return instance.name().substring(0, instance.name().indexOf('/'));
-}
-
-String nativeKind(MAlias alias) {
-    return alias
-        .directives()
-        .stream()
-        .filter(d -> d instanceof NativeDirective)
-        .map(d -> ((NativeDirective) d).arg())
-        .findFirst()
-        .orElse(null);
-}
-
-int nativeSize(MAlias alias) {
-    if (!(alias.target() instanceof MBytes bytes)) {
-        throw new CodegenError(
-            "'" +
-                instanceToString(alias.instance()) +
-                "' is #native, so it has to be an alias of (bytes N)"
-        );
-    }
-
-    return bytes.size();
-}
-
-CodegenError noNativeType(MAlias alias, String language) {
+CodegenError noNativeType(Mono.Native type, String language) {
     return new CodegenError(
         "no " +
             language +
             " type for (#native " +
-            nativeKind(alias) +
+            type.kind() +
             ") of " +
-            nativeSize(alias) +
+            type.size() +
             " byte(s) in '" +
-            instanceToString(alias.instance()) +
+            instanceToString(type.instance()) +
             "'"
     );
 }
@@ -2169,8 +2441,8 @@ final class CppCodeGenerator {
     private final CppCodeWriter writer;
     private final String namespace;
     private final NameMangler mangler = new NameMangler(keywords, "C++");
-    private final Map<Instance, MDeclaration> declarations = new HashMap<>();
-    private final Map<Instance, String> names = new HashMap<>();
+    private Map<Mono.Instance, Mono.Declaration> declarations;
+    private final Map<Mono.Instance, String> names = new HashMap<>();
     private String currentNamespace = null;
 
     private boolean namespaceStart = true;
@@ -2181,10 +2453,8 @@ final class CppCodeGenerator {
         this.writer = new CppCodeWriter(ident);
     }
 
-    Map<String, String> generate(MProgram program, String header) {
-        for (var decl : program.declarations()) {
-            declarations.put(decl.instance(), decl);
-        }
+    Map<String, String> generate(Mono.Program program, String header) {
+        declarations = program.declarations();
 
         assignNames(program);
         var ordered = order(program);
@@ -2195,7 +2465,7 @@ final class CppCodeGenerator {
         writer.newline();
 
         for (var decl : ordered) {
-            if (!(decl instanceof MAlias)) {
+            if (decl instanceof Mono.Struct || decl instanceof Mono.Union) {
                 enterNamespace(decl.instance());
                 writer.forwardStruct(names.get(decl.instance()));
             }
@@ -2205,9 +2475,10 @@ final class CppCodeGenerator {
             enterNamespace(decl.instance());
 
             switch (decl) {
-                case MAlias a -> emitAlias(a);
-                case MStruct s -> emitStruct(s);
-                case MUnion u -> emitUnion(u);
+                case Mono.Alias a -> emitAlias(a);
+                case Mono.Native n -> emitNative(n);
+                case Mono.Struct s -> emitStruct(s);
+                case Mono.Union u -> emitUnion(u);
             }
         }
 
@@ -2228,28 +2499,28 @@ final class CppCodeGenerator {
             .include("vector");
     }
 
-    private String namespaceOf(Instance instance) {
+    private String namespaceOf(Mono.Instance instance) {
         var module = mangler.identifier(
-            snake(NameMangler.words(moduleOf(instance)))
+            snake(NameMangler.words(instance.name().module()))
         );
         return namespace + "::" + (module.equals("std") ? "std_" : module);
     }
 
-    private void assignNames(MProgram program) {
-        var taken = new HashMap<String, Instance>();
+    private void assignNames(Mono.Program program) {
+        var taken = new HashMap<String, Mono.Instance>();
         var modules = new HashMap<String, String>();
 
-        for (var decl : program.declarations()) {
+        for (var decl : program.declarations().values()) {
             var instance = decl.instance();
             var ns = namespaceOf(instance);
-            var module = modules.putIfAbsent(ns, moduleOf(instance));
+            var module = modules.putIfAbsent(ns, instance.name().module());
 
-            if (module != null && !module.equals(moduleOf(instance))) {
+            if (module != null && !module.equals(instance.name().module())) {
                 throw new CodegenError(
                     "modules '" +
                         module +
                         "' and '" +
-                        moduleOf(instance) +
+                        instance.name().module() +
                         "' both become C++ namespace " +
                         ns
                 );
@@ -2274,13 +2545,13 @@ final class CppCodeGenerator {
         }
     }
 
-    // C++ needs a full definition of every type stored by value, and every alias before it is
-    // used. Structs and unions are forward declared, which is enough for std::vector elements.
-    private List<MDeclaration> order(MProgram program) {
-        var done = new LinkedHashSet<Instance>();
-        var visiting = new HashSet<Instance>();
+    // C++ needs a full definition of every type stored by value, and every alias (natives
+    // included) before it is used. Structs and unions are forward declared, which is enough for std::vector elements.
+    private List<Mono.Declaration> order(Mono.Program program) {
+        var done = new LinkedHashSet<Mono.Instance>();
+        var visiting = new HashSet<Mono.Instance>();
 
-        for (var decl : program.declarations()) {
+        for (var decl : program.declarations().values()) {
             visit(decl.instance(), visiting, done);
         }
 
@@ -2288,9 +2559,9 @@ final class CppCodeGenerator {
     }
 
     private void visit(
-        Instance instance,
-        Set<Instance> visiting,
-        Set<Instance> done
+        Mono.Instance instance,
+        Set<Mono.Instance> visiting,
+        Set<Mono.Instance> done
     ) {
         if (done.contains(instance)) {
             return;
@@ -2313,17 +2584,19 @@ final class CppCodeGenerator {
         done.add(instance);
     }
 
-    private Set<Instance> dependencies(MDeclaration decl) {
-        var out = new LinkedHashSet<Instance>();
+    private Set<Mono.Instance> dependencies(Mono.Declaration decl) {
+        var out = new LinkedHashSet<Mono.Instance>();
 
         switch (decl) {
-            case MAlias a -> declared(a.target(), out);
-            case MStruct s -> {
+            case Mono.Alias a -> declared(a.target(), out);
+            case Mono.Native _ -> {
+            }
+            case Mono.Struct s -> {
                 for (var field : s.fields()) {
                     complete(field.type(), out, new HashSet<>());
                 }
             }
-            case MUnion u -> {
+            case Mono.Union u -> {
                 for (var variant : u.variants()) {
                     complete(variant.type(), out, new HashSet<>());
                 }
@@ -2333,46 +2606,52 @@ final class CppCodeGenerator {
         return out;
     }
 
-    private void declared(MType type, Set<Instance> out) {
+    private void declared(Mono.Type type, Set<Mono.Instance> out) {
         switch (type) {
-            case MRef r -> {
-                if (declarations.get(r.instance()) instanceof MAlias) {
+            case Mono.Ref r -> {
+                var decl = declarations.get(r.instance());
+
+                if (decl instanceof Mono.Alias || decl instanceof Mono.Native) {
                     out.add(r.instance());
                 }
             }
-            case MArray a -> declared(a.element(), out);
-            case MSlice s -> declared(s.element(), out);
-            case MBytes _ -> {
+            case Mono.Array a -> declared(a.element(), out);
+            case Mono.Slice s -> declared(s.element(), out);
+            case Mono.Bytes _ -> {
             }
-            case MBits _ -> {
+            case Mono.Bits _ -> {
             }
         }
     }
 
     // A value of the type is stored, so everything it is made of must be defined, including
     // whatever an alias stands for.
-    private void complete(MType type, Set<Instance> out, Set<Instance> seen) {
+    private void complete(
+        Mono.Type type,
+        Set<Mono.Instance> out,
+        Set<Mono.Instance> seen
+    ) {
         switch (type) {
-            case MRef r -> {
+            case Mono.Ref r -> {
                 out.add(r.instance());
 
                 if (
-                    declarations.get(r.instance()) instanceof MAlias a &&
+                    declarations.get(r.instance()) instanceof Mono.Alias a &&
                     seen.add(r.instance())
                 ) {
                     complete(a.target(), out, seen);
                 }
             }
-            case MArray a -> complete(a.element(), out, seen);
-            case MSlice s -> declared(s.element(), out);
-            case MBytes _ -> {
+            case Mono.Array a -> complete(a.element(), out, seen);
+            case Mono.Slice s -> declared(s.element(), out);
+            case Mono.Bytes _ -> {
             }
-            case MBits _ -> {
+            case Mono.Bits _ -> {
             }
         }
     }
 
-    private void enterNamespace(Instance instance) {
+    private void enterNamespace(Mono.Instance instance) {
         var ns = namespaceOf(instance);
 
         if (ns.equals(currentNamespace)) {
@@ -2398,20 +2677,20 @@ final class CppCodeGenerator {
         afterStruct = struct;
     }
 
-    private String type(MType type) {
+    private String type(Mono.Type type) {
         return switch (type) {
-            case MRef r -> "::" +
+            case Mono.Ref r -> "::" +
                 namespaceOf(r.instance()) +
                 "::" +
                 names.get(r.instance());
-            case MBytes b -> "std::array<std::byte, " + b.size() + ">";
-            case MBits b -> bits(b.size());
-            case MArray a -> "std::array<" +
+            case Mono.Bytes b -> "std::array<std::byte, " + b.size() + ">";
+            case Mono.Bits b -> bits(b.size());
+            case Mono.Array a -> "std::array<" +
                 type(a.element()) +
                 ", " +
                 a.length() +
                 ">";
-            case MSlice s -> "std::vector<" + type(s.element()) + ">";
+            case Mono.Slice s -> "std::vector<" + type(s.element()) + ">";
         };
     }
 
@@ -2431,8 +2710,8 @@ final class CppCodeGenerator {
         return "std::bitset<" + size + ">";
     }
 
-    private String nativeType(MAlias alias, String kind) {
-        var type = switch (kind + " " + nativeSize(alias)) {
+    private String nativeType(Mono.Native type) {
+        return switch (type.kind() + " " + type.size()) {
             case "unsigned 1" -> "std::uint8_t";
             case "unsigned 2" -> "std::uint16_t";
             case "unsigned 4" -> "std::uint32_t";
@@ -2445,22 +2724,21 @@ final class CppCodeGenerator {
             case "float 8" -> "double";
             case "bool 1" -> "bool";
             case "char 1" -> "char";
-            default -> throw noNativeType(alias, "C++");
+            default -> throw noNativeType(type, "C++");
         };
-
-        return type;
     }
 
-    private void emitAlias(MAlias alias) {
-        var kind = nativeKind(alias);
-        var target =
-            kind != null ? nativeType(alias, kind) : type(alias.target());
-
+    private void emitAlias(Mono.Alias alias) {
         separate(false);
-        writer.alias(names.get(alias.instance()), target);
+        writer.alias(names.get(alias.instance()), type(alias.target()));
     }
 
-    private void emitStruct(MStruct struct) {
+    private void emitNative(Mono.Native type) {
+        separate(false);
+        writer.alias(names.get(type.instance()), nativeType(type));
+    }
+
+    private void emitStruct(Mono.Struct struct) {
         var fields = mangler.memberNames(
             struct.instance(),
             struct
@@ -2487,7 +2765,7 @@ final class CppCodeGenerator {
     // Each variant is a wrapper struct, so variants keep their names and two variants of the
     // same type stay distinct. The variant member is called `value`, so no wrapper may be, and a
     // nested struct cannot have the name of the union holding it either.
-    private void emitUnion(MUnion union) {
+    private void emitUnion(Mono.Union union) {
         if (union.variants().isEmpty()) {
             throw new CodegenError(
                 "'" + instanceToString(union.instance()) + "' has no variants"
@@ -2678,9 +2956,9 @@ final class JavaCodeGenerator {
     private final String pkg;
     private final String ident;
     private final NameMangler mangler = new NameMangler(keywords, "Java");
-    private final Map<Instance, String> natives = new HashMap<>();
+    private final Map<Mono.Instance, String> natives = new HashMap<>();
     private final Map<String, String> holders = new HashMap<>();
-    private final Map<Instance, String> names = new HashMap<>();
+    private final Map<Mono.Instance, String> names = new HashMap<>();
 
     // Types are always written fully qualified, which breaks if a class in scope has the name of
     // the first package segment, so no generated class may be called that or `java`.
@@ -2694,18 +2972,18 @@ final class JavaCodeGenerator {
 
     // Generates one file per module, `<package dirs>/<module>.java`, holding a class that
     // nests every instance of the module. Modules with nothing to emit get no file.
-    Map<String, String> generate(MProgram program) {
-        var modules = new LinkedHashMap<String, List<MDeclaration>>();
+    Map<String, String> generate(Mono.Program program) {
+        var modules = new LinkedHashMap<String, List<Mono.Declaration>>();
 
-        for (var decl : program.declarations()) {
+        for (var decl : program.declarations().values()) {
             modules
-                .computeIfAbsent(moduleOf(decl.instance()), _ ->
+                .computeIfAbsent(decl.instance().name().module(), _ ->
                     new ArrayList<>()
                 )
                 .add(decl);
 
-            if (decl instanceof MAlias a && nativeKind(a) != null) {
-                natives.put(a.instance(), nativeType(a, nativeKind(a)));
+            if (decl instanceof Mono.Native n) {
+                natives.put(n.instance(), nativeType(n));
             }
         }
 
@@ -2742,7 +3020,7 @@ final class JavaCodeGenerator {
         return id;
     }
 
-    private void assignNames(Map<String, List<MDeclaration>> modules) {
+    private void assignNames(Map<String, List<Mono.Declaration>> modules) {
         var files = new HashMap<String, String>();
 
         for (var module : modules.keySet()) {
@@ -2772,7 +3050,7 @@ final class JavaCodeGenerator {
             var nested = new HashSet<>(reserved);
             nested.add(holder);
 
-            var taken = new HashMap<String, Instance>();
+            var taken = new HashMap<String, Mono.Instance>();
 
             for (var decl : entry.getValue()) {
                 var instance = decl.instance();
@@ -2807,27 +3085,27 @@ final class JavaCodeGenerator {
         }
     }
 
-    private String qualified(Instance instance) {
+    private String qualified(Mono.Instance instance) {
         return (
             pkg +
             "." +
-            holders.get(moduleOf(instance)) +
+            holders.get(instance.name().module()) +
             "." +
             names.get(instance)
         );
     }
 
-    private String type(MType type, boolean boxed) {
+    private String type(Mono.Type type, boolean boxed) {
         return switch (type) {
-            case MRef r when natives.containsKey(r.instance()) -> box(
+            case Mono.Ref r when natives.containsKey(r.instance()) -> box(
                 natives.get(r.instance()),
                 boxed
             );
-            case MRef r -> qualified(r.instance());
-            case MBytes _ -> list("java.lang.Byte");
-            case MBits b -> box(bits(b.size()), boxed);
-            case MArray a -> list(type(a.element(), true));
-            case MSlice s -> list(type(s.element(), true));
+            case Mono.Ref r -> qualified(r.instance());
+            case Mono.Bytes _ -> list("java.lang.Byte");
+            case Mono.Bits b -> box(bits(b.size()), boxed);
+            case Mono.Array a -> list(type(a.element(), true));
+            case Mono.Slice s -> list(type(s.element(), true));
         };
     }
 
@@ -2869,8 +3147,8 @@ final class JavaCodeGenerator {
         return "java.util.BitSet";
     }
 
-    private String nativeType(MAlias alias, String kind) {
-        return switch (kind + " " + nativeSize(alias)) {
+    private String nativeType(Mono.Native type) {
+        return switch (type.kind() + " " + type.size()) {
             case "unsigned 1", "signed 1", "char 1" -> "byte";
             case "unsigned 2", "signed 2" -> "short";
             case "unsigned 4", "signed 4" -> "int";
@@ -2878,11 +3156,11 @@ final class JavaCodeGenerator {
             case "float 4" -> "float";
             case "float 8" -> "double";
             case "bool 1" -> "boolean";
-            default -> throw noNativeType(alias, "Java");
+            default -> throw noNativeType(type, "Java");
         };
     }
 
-    private String emitModule(String holder, List<MDeclaration> decls) {
+    private String emitModule(String holder, List<Mono.Declaration> decls) {
         var writer = new JavaCodeWriter(ident);
 
         writer.comment("Generated by bajtek. Do not edit.").newline();
@@ -2894,16 +3172,19 @@ final class JavaCodeGenerator {
             writer.newline();
 
             switch (decl) {
-                case MAlias a -> emitAlias(writer, a);
-                case MStruct s -> emitStruct(writer, s);
-                case MUnion u -> emitUnion(writer, holder, u);
+                case Mono.Alias a -> emitAlias(writer, a);
+                case Mono.Native _ -> throw new IllegalStateException(
+                    "natives are Java primitives, so they are never emitted"
+                );
+                case Mono.Struct s -> emitStruct(writer, s);
+                case Mono.Union u -> emitUnion(writer, holder, u);
             }
         }
 
         return writer.endClass().code();
     }
 
-    private void emitAlias(JavaCodeWriter writer, MAlias alias) {
+    private void emitAlias(JavaCodeWriter writer, Mono.Alias alias) {
         writer.record(
             "public ",
             names.get(alias.instance()),
@@ -2912,7 +3193,7 @@ final class JavaCodeGenerator {
         );
     }
 
-    private void emitStruct(JavaCodeWriter writer, MStruct struct) {
+    private void emitStruct(JavaCodeWriter writer, Mono.Struct struct) {
         var fields = mangler.memberNames(
             struct.instance(),
             struct
@@ -2941,7 +3222,11 @@ final class JavaCodeGenerator {
 
     // A union is a sealed interface with one nested record per variant. Nested types cannot have
     // the name of a type enclosing them.
-    private void emitUnion(JavaCodeWriter writer, String holder, MUnion union) {
+    private void emitUnion(
+        JavaCodeWriter writer,
+        String holder,
+        Mono.Union union
+    ) {
         if (union.variants().isEmpty()) {
             throw new CodegenError(
                 "'" + instanceToString(union.instance()) + "' has no variants"
@@ -3001,8 +3286,14 @@ TreeNode toTreeNode(Record node) {
             case null -> {
             }
             case TokenPos p -> pos = p;
-            case Instance i -> label.append(" ").append(instanceToString(i));
-            case MArg a -> children.add(
+            case Mono.Instance i -> label
+                .append(" ")
+                .append(instanceToString(i));
+            case CanonicalName q -> label.append(" ").append(q);
+            case Boolean b -> {
+                if (b) label.append(" ").append(name);
+            }
+            case Mono.Arg a -> children.add(
                 new TreeNode(name + ": " + monoToString(a), List.of())
             );
             case Record r -> {
@@ -3027,15 +3318,14 @@ TreeNode toTreeNode(Record node) {
             case List<?> list -> label.append(" ").append(list);
             case Map<?, ?> map when map.isEmpty() -> {
             }
+            // Map values carry their own name, so only the values are shown.
             case Map<?, ?> map -> children.add(
                 new TreeNode(
                     name,
                     map
-                        .entrySet()
+                        .values()
                         .stream()
-                        .map(e ->
-                            toTreeNode(e.getKey().toString(), e.getValue())
-                        )
+                        .map(x -> toTreeNode((Record) x))
                         .toList()
                 )
             );
@@ -3048,25 +3338,6 @@ TreeNode toTreeNode(Record node) {
     }
 
     return new TreeNode(label.toString(), children);
-}
-
-// A map entry is a node named by its key, with a list of records as its children.
-TreeNode toTreeNode(String key, Object value) {
-    if (!(value instanceof List<?> list)) {
-        return new TreeNode(key + " " + value, List.of());
-    }
-
-    return new TreeNode(
-        key,
-        list
-            .stream()
-            .map(x ->
-                x instanceof Record r
-                    ? toTreeNode(r)
-                    : new TreeNode(x.toString(), List.of())
-            )
-            .toList()
-    );
 }
 
 void renderTree(TreeNode node, String prefix, boolean last, StringBuilder out) {
@@ -3098,17 +3369,18 @@ enum CLIAction {
     AST,
     RESOLVE,
     MONO,
+    LAYOUT,
     CPP,
     JAVA,
 }
 
-List<Module> loadModulesFromFile(String path) throws IOException {
+List<Ast.Module> loadModulesFromFile(String path) throws IOException {
     var file = Paths.get(path);
     var directory = file.getParent() != null ? file.getParent() : Paths.get("");
     return new ModuleLoader(directory).loadFile(file);
 }
 
-List<Module> loadModulesFromStdin() throws IOException {
+List<Ast.Module> loadModulesFromStdin() throws IOException {
     var source = new String(System.in.readAllBytes(), StandardCharsets.UTF_8);
     return new ModuleLoader(Paths.get("")).loadSource(source, "<stdin>");
 }
@@ -3143,6 +3415,8 @@ void main(String[] args) throws IOException {
             mode = CLIAction.RESOLVE;
         } else if (arg.equals("--mono")) {
             mode = CLIAction.MONO;
+        } else if (arg.equals("--layout")) {
+            mode = CLIAction.LAYOUT;
         } else if (arg.equals("--cpp")) {
             mode = CLIAction.CPP;
         } else if (arg.equals("--java")) {
@@ -3174,10 +3448,7 @@ void main(String[] args) throws IOException {
             }
             case RESOLVE -> {
                 var program = new Resolver().resolve(modules);
-
-                for (var module : program.modules()) {
-                    System.out.println(astToString(module));
-                }
+                System.out.println(astToString(program));
             }
             case MONO -> {
                 var program = new Resolver().resolve(modules);
@@ -3186,10 +3457,20 @@ void main(String[] args) throws IOException {
 
                 System.out.println(astToString(mono));
             }
+            case LAYOUT -> {
+                var program = new Resolver().resolve(modules);
+                new KindChecker().check(program);
+                var mono = new Monomorphizer(program).monomorphize();
+                var layout = new LayoutCalculator(mono).calculate();
+
+                System.out.println(layoutToString(layout));
+            }
             case CPP -> {
                 var program = new Resolver().resolve(modules);
                 new KindChecker().check(program);
                 var mono = new Monomorphizer(program).monomorphize();
+                // Codegen does not read the layout yet, but a schema without one gets no code.
+                new LayoutCalculator(mono).calculate();
 
                 writeFiles(
                     Paths.get(out),
@@ -3203,6 +3484,8 @@ void main(String[] args) throws IOException {
                 var program = new Resolver().resolve(modules);
                 new KindChecker().check(program);
                 var mono = new Monomorphizer(program).monomorphize();
+                // Codegen does not read the layout yet, but a schema without one gets no code.
+                new LayoutCalculator(mono).calculate();
 
                 writeFiles(
                     Paths.get(out),
@@ -3210,7 +3493,7 @@ void main(String[] args) throws IOException {
                 );
             }
         }
-    } catch (SyntaxError | CodegenError e) {
+    } catch (SyntaxError | LayoutError | CodegenError e) {
         System.err.println(e.getMessage());
         System.exit(1);
     }

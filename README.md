@@ -18,10 +18,8 @@ Declarations can be generic over types and numbers: `(struct (pair A B) ...)` an
 how it is used; a parameter that is never constrained is a type. Sizes in `bytes`, `bits` and
 `array` can be number parameters, e.g. `(type (blob N) (bytes N))`.
 
-Directives, written with `#`, adjust encoding:
+Directives, written with `#`, adjust how declarations are compiled:
 
-- `#pack`: use a packed layout
-- `(#endian little|big)`: byte order, on a declaration or a single field
 - `(#native kind)`: tells codegen how to map a `bytes` alias to a native type
 - `#open`: on an import, brings that module's names into scope unqualified
 
@@ -35,8 +33,16 @@ written `(* ... *)` and can be nested.
 Compiler pipeline: lexer, S-expression parser, elaboration into a typed AST, module loading,
 name resolution, kind checking, monomorphization. Monomorphization starts from every non-generic
 declaration and creates one instance per generic declaration and argument list it uses, e.g.
-`(network/pair prelude/u16 network/text)`; aliases are kept as instances, not expanded. Still to
-come: layout and serialization code.
+`(network/pair prelude/u16 network/text)`; aliases are kept as instances, not expanded. Each
+stage has its own types (`Ast`, `Resolved`, `Mono`), holding only what the next stage needs.
+Still to come: serialization code.
+
+Layout computes how each instance is written on the wire: values in order with no padding.
+`(bits N)` takes whole bytes, `(array T N)` is N values of T, a slice is its length `L` followed
+by its elements, and a union is its `u8` tag followed by the active variant. A size is either
+fixed or a minimum, e.g. `network/text 2+`. Layout rejects types with no finite value (a struct
+that contains itself), unions with no variants or more variants than the tag can count, and
+slice lengths that are not unsigned integers.
 
 Code generators write into an output directory. Instance names are mangled from their arguments,
 e.g. `(pair u16 text)`, and each generator follows its language's naming conventions: C++ names
@@ -92,7 +98,7 @@ e.g. `new Message.Leave(42L)`. `bytes`, `array` and `slice` all become `java.uti
         (points (vec geometry/point2d))
         (label (option (vec char)))
         (color (array u8 3))
-    ) #pack (#endian little))
+    ))
 ))
 ```
 
