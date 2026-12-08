@@ -42,6 +42,18 @@ ast-example:
 resolve-example:
     just resolve examples/network.bajt
 
+# Run the doctest tests of the C++ codecs generated from the network example.
+# Also writes compile_commands.json, so clangd can find the generated header and doctest.
+test-cpp:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    out=build/cpp
+    mkdir -p "$out"
+    java {{ main }} --cpp examples/network.bajt -o "$out" > /dev/null
+    c++ -std=c++23 -Wall -Wextra -I "$out" -MJ "$out/codec_test.json" tests/cpp/codec_test.cpp -o "$out/codec_test"
+    printf '[\n%s\n]\n' "$(sed '$ s/,$//' "$out/codec_test.json")" > compile_commands.json
+    "$out/codec_test"
+
 # Check that every example generates C++ and Java code that compiles
 check:
     #!/usr/bin/env bash
@@ -51,7 +63,7 @@ check:
     for file in examples/*.bajt; do
         name=$(basename "$file" .bajt)
         java {{ main }} --cpp "$file" -o "$out/$name/cpp" 2> /dev/null
-        printf '#include "%s"\n' "$out/$name/cpp/$name.hpp" | c++ -std=c++23 -Wall -Wextra -fsyntax-only -x c++ -
+        printf '#include "%s"\n' "$out/$name/cpp/$name.hpp" | c++ -std=c++23 -Wall -Wextra -Wno-unused-command-line-argument -fsyntax-only -x c++ -
         java {{ main }} --java "$file" -o "$out/$name/java" 2> /dev/null
         if [ -d "$out/$name/java" ]; then
             javac -Xlint:all -Werror -d "$out/$name/classes" $(find "$out/$name/java" -name '*.java')

@@ -1,5 +1,5 @@
 {
-  description = "Java dev shell";
+  description = "Bajtek dev shell";
 
   inputs.nixpkgs.url = "github:nixos/nixpkgs/nixos-unstable";
 
@@ -16,7 +16,8 @@
           jdk = pkgs.jdk25;
         in
         {
-          default = pkgs.mkShell {
+          # clangStdenv makes `cc`/`c++` clang, which matches what clangd understands.
+          default = pkgs.mkShell.override { stdenv = pkgs.clangStdenv; } {
             packages = [
               jdk
               (pkgs.maven.override { jdk_headless = jdk; })
@@ -24,6 +25,9 @@
               pkgs.jdt-language-server
               pkgs.google-java-format
               pkgs.just
+              pkgs.doctest
+              # clangd, clang-format and clang-tidy, wrapped to find the Nix headers.
+              pkgs.clang-tools
             ];
 
             JAVA_HOME = jdk.home;

@@ -1,0 +1,9 @@
+(module app (
+    (type text (slice char u16))
+
+    (struct user (
+        (name text)
+        (login text)
+        (password text)
+    ))
+))

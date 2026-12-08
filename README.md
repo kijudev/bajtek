@@ -118,7 +118,9 @@ See [`examples/`](examples) for the prelude and a larger network protocol schema
 
 ## Usage
 
-Requires JDK 25. `nix develop` provides a dev shell with it.
+Requires JDK 25. `nix develop` provides a dev shell with it, plus clang, clangd and doctest for the
+C++ side; with direnv, `direnv allow` loads it automatically through `.envrc`. For clangd, run
+`just test-cpp` once: it generates the header into `build/cpp` and writes `compile_commands.json`.
 
 ```sh
 java src/Main.java FILE                # parse FILE and print it back as an S-expression
@@ -143,4 +145,5 @@ just cpp FILE DIR   # generate a C++ header for FILE and its imports into DIR
 just java FILE DIR  # generate Java sources for FILE and its imports into DIR
 just example        # print the typed AST of examples/network.bajt
 just check          # check that every example generates C++ and Java code that compiles
+just test-cpp       # run the doctest tests of the generated C++ codecs
 ```
