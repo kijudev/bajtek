@@ -35,7 +35,7 @@ name resolution, kind checking, monomorphization. Monomorphization starts from e
 declaration and creates one instance per generic declaration and argument list it uses, e.g.
 `(network/pair prelude/u16 network/text)`; aliases are kept as instances, not expanded. Each
 stage has its own types (`Ast`, `Resolved`, `Mono`), holding only what the next stage needs.
-Still to come: serialization code.
+Serialization code exists for C++; Java is still to come.
 
 Layout computes how each instance is written on the wire: values in order with no padding.
 `(bits N)` takes whole bytes, `(array T N)` is N values of T, a slice is its length `L` followed
@@ -52,6 +52,18 @@ fields are camelCase. Names that the target language does not allow get a traili
 C++ codegen emits one header, `<module>.hpp` for the input module, with a model type per instance,
 in `namespace bajtek::<module>`: aliases become `using`, structs become structs, and a union becomes
 a struct holding a `std::variant` of one wrapper struct per variant, e.g. `message::leave{42}`.
+
+The header also has the codecs (C++23, no exceptions). Every struct and union has
+`to_bytes() -> std::expected<std::vector<std::byte>, bajtek::error>` and a static
+`from_bytes(std::span<const std::byte>) -> std::expected<T, bajtek::error>`, which rejects trailing
+bytes. Underneath, every instance gets an `encode_<name>` and a `decode_<name>` function. These are
+generated from the schema type rather than the C++ type, because different schema types can share
+a C++ type: `text` and `(vec char)` are both `std::vector<char>` but have different length types.
+Integers and floats are little-endian. A `(bits N)` is stored least significant bit first. Decoding
+is strict, so every value has exactly one encoding: it rejects a `bool` other than 0 or 1, a union
+tag with no variant, and set bits past N in a `(bits N)`. Encoding fails on a slice with more
+elements than its length type can count. Before allocating a slice, the decoder checks that the
+remaining input can hold that many elements at their minimum layout size.
 
 Java codegen emits one file per module, e.g. `bajtek/Network.java`, holding a class with one nested
 type per instance. Aliases are nominal, so each becomes a record wrapping its target, except
@@ -113,7 +125,8 @@ java src/Main.java FILE                # parse FILE and print it back as an S-ex
 java src/Main.java --ast FILE          # load FILE and its imports, print the typed AST of each
 java src/Main.java --resolve FILE      # like --ast, with every name resolved to "module/name"
 java src/Main.java --mono FILE         # kind check and print every instance the schema uses
-java src/Main.java --cpp FILE -o DIR   # generate a C++ header with the model types into DIR
+java src/Main.java --layout FILE       # print the wire size of every instance
+java src/Main.java --cpp FILE -o DIR   # generate a C++ header with the model types and codecs into DIR
 java src/Main.java --java FILE -o DIR  # generate Java sources with the model types into DIR
 java src/Main.java --ast < FILE        # read from stdin; imports are looked up in the current directory
 ```

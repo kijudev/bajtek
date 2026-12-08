@@ -51,7 +51,7 @@ check:
     for file in examples/*.bajt; do
         name=$(basename "$file" .bajt)
         java {{ main }} --cpp "$file" -o "$out/$name/cpp" 2> /dev/null
-        printf '#include "%s"\n' "$out/$name/cpp/$name.hpp" | c++ -std=c++20 -Wall -Wextra -fsyntax-only -x c++ -
+        printf '#include "%s"\n' "$out/$name/cpp/$name.hpp" | c++ -std=c++23 -Wall -Wextra -fsyntax-only -x c++ -
         java {{ main }} --java "$file" -o "$out/$name/java" 2> /dev/null
         if [ -d "$out/$name/java" ]; then
             javac -Xlint:all -Werror -d "$out/$name/classes" $(find "$out/$name/java" -name '*.java')
